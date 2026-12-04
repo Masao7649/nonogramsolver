@@ -1,7 +1,26 @@
+// Nonogram solver v2: exact line DP + propagation + loopy belief propagation
+// (BP) guided depth-first search.
+//
+// Why BP: on the big random puzzles line solving alone settles almost
+// nothing (44x43: 18 of 1892 cells), so the search needs guidance from
+// outside single lines. Loopy BP passes messages between each row and
+// column factor; the marginals it converges to are usually near 0/1 and
+// point at the planted grid, so branching on the most uncertain cell and
+// trying its likelier value first walks almost straight to a solution.
+//
+// All work is budgeted by counts, never by the clock, so two runs write
+// the same bytes. BP runs a fixed number of damped iterations, warm-started
+// from the parent node's beliefs, so its result is a pure function of the
+// grid state.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// Grid values: -1 unknown, 0 empty, 1 filled.
+
+// ---- scratch buffers, reused so the search loop allocates nothing ----
 const MAXN = 72;
 const fwd = new Float64Array((MAXN + 1) * (MAXN + 1));
 const bwd = new Float64Array((MAXN + 1) * (MAXN + 2));
@@ -10,10 +29,12 @@ const empBad = new Int32Array(MAXN + 1);
 const diff = new Float64Array(MAXN + 2);
 const prodPref = new Float64Array(MAXN + 1);
 const zeroPref = new Int32Array(MAXN + 1);
-const pK = new Int8Array(MAXN);
-const pF = new Int8Array(MAXN);
-const mL = new Float64Array(MAXN);
-function PP(text: string) {
+const propKnown = new Int8Array(MAXN);
+const propForced = new Int8Array(MAXN);
+const margLine = new Float64Array(MAXN);
+
+// ---- puzzle parsing ----
+function parsePuzzle(text: string) {
   const lines = text.trim().split('\n');
   const [w, h] = lines[0]!.split(' ').map(Number);
   const clue = (l: string) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
@@ -24,21 +45,26 @@ function PP(text: string) {
     cols: lines.slice(1 + h, 1 + h + w).map(clue),
   };
 }
-function SL(n: number, bl: number[], Kn: Int8Array, F: Int8Array): boolean {
-  const k = bl.length;
+
+// ---- exact line solve ----
+// known: Int8Array length n of -1/0/1. forced: Int8Array length n, written
+// with -1 unknown, 0 empty, 1 filled for every cell the line settles.
+// Returns false when no placement fits the known cells (contradiction).
+function solveLine(n: number, blocks: number[], known: Int8Array, forced: Int8Array): boolean {
+  const k = blocks.length;
   const W = MAXN + 1;
   fillBad[0] = 0;
   empBad[0] = 0;
   for (let i = 0; i < n; i++) {
-    fillBad[i + 1] = fillBad[i] + (Kn[i] === 0 ? 1 : 0);
-    empBad[i + 1] = empBad[i] + (Kn[i] === 1 ? 1 : 0);
+    fillBad[i + 1] = fillBad[i] + (known[i] === 0 ? 1 : 0);
+    empBad[i + 1] = empBad[i] + (known[i] === 1 ? 1 : 0);
   }
   const fillOk = (a: number, b: number) => fillBad[b + 1] - fillBad[a] === 0;
-  const empOk = (i: number) => Kn[i] !== 1;
+  const empOk = (i: number) => known[i] !== 1;
   fwd[0] = 1;
   for (let i = 1; i <= n; i++) fwd[i] = empBad[i] === 0 ? 1 : 0;
   for (let j = 1; j <= k; j++) {
-    const L = bl[j - 1]!;
+    const L = blocks[j - 1]!;
     const base = j * W;
     const prev = (j - 1) * W;
     fwd[base] = 0;
@@ -55,7 +81,7 @@ function SL(n: number, bl: number[], Kn: Int8Array, F: Int8Array): boolean {
   for (let i = 0; i <= n; i++) bwd[k * W2 + i] = empBad[n] - empBad[i] === 0 ? 1 : 0;
   bwd[k * W2 + n] = 1;
   for (let j = k - 1; j >= 0; j--) {
-    const L = bl[j]!;
+    const L = blocks[j]!;
     const base = j * W2;
     const next = (j + 1) * W2;
     bwd[base + n] = 0;
@@ -69,25 +95,25 @@ function SL(n: number, bl: number[], Kn: Int8Array, F: Int8Array): boolean {
   }
   let solvable = fwd[k * W + n] === 1;
   if (!solvable && k > 0) {
-    const L = bl[k - 1]!;
+    const L = blocks[k - 1]!;
     solvable = fwd[(k - 1) * W + n - L] === 1 && fillOk(n - L, n - 1);
   }
   if (!solvable) return false;
   const canEmpty = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
-    if (!empOk(i)) continue; 
+    if (!empOk(i)) continue; // a known-filled cell can never be empty
     for (let j = 0; j <= k; j++) {
       const g = fwd[j * W + i] === 1 ||
-        (j > 0 && i >= bl[j - 1]! && fwd[(j - 1) * W + i - bl[j - 1]!] === 1 && fillOk(i - bl[j - 1]!, i - 1));
+        (j > 0 && i >= blocks[j - 1]! && fwd[(j - 1) * W + i - blocks[j - 1]!] === 1 && fillOk(i - blocks[j - 1]!, i - 1));
       if (!g) continue;
       const h = bwd[j * W2 + i + 1] === 1 ||
-        (j < k && i + 1 + bl[j]! <= n && fillOk(i + 1, i + bl[j]!) && bwd[(j + 1) * W2 + i + 1 + bl[j]!] === 1);
+        (j < k && i + 1 + blocks[j]! <= n && fillOk(i + 1, i + blocks[j]!) && bwd[(j + 1) * W2 + i + 1 + blocks[j]!] === 1);
       if (h) { canEmpty[i] = 1; break; }
     }
   }
   diff.fill(0, 0, n + 1);
   for (let j = 0; j < k; j++) {
-    const L = bl[j]!;
+    const L = blocks[j]!;
     const fbase = j * W;
     const bbase = (j + 1) * W2;
     for (let s = 0; s + L <= n; s++) {
@@ -102,13 +128,16 @@ function SL(n: number, bl: number[], Kn: Int8Array, F: Int8Array): boolean {
     cover += diff[i]!;
     const canFill = cover > 0;
     if (!canFill && !canEmpty[i]) return false;
-    F[i] = canFill ? (canEmpty[i] ? -1 : 1) : 0;
+    forced[i] = canFill ? (canEmpty[i] ? -1 : 1) : 0;
   }
   return true;
 }
-function PG(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], init?: number[]): string {
-  const lineKnown = pK;
-  const lineForced = pF;
+
+// ---- propagation ----
+// grid: Int8Array h*w. Returns 'solved' | 'stuck' | 'bad'.
+function propagate(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], init?: number[]): string {
+  const lineKnown = propKnown;
+  const lineForced = propForced;
   const queue: number[] = [];
   const inQ = new Uint8Array(h + w);
   const start = init ?? Array.from({ length: h + w }, (_, i) => i);
@@ -119,14 +148,14 @@ function PG(grid: Int8Array, w: number, h: number, rows: number[][], cols: numbe
     inQ[l] = 0;
     const isRow = l < h;
     const n = isRow ? w : h;
-    const bl = isRow ? rows[l]! : cols[l - h]!;
+    const blocks = isRow ? rows[l]! : cols[l - h]!;
     if (isRow) {
       for (let x = 0; x < w; x++) lineKnown[x] = grid[l * w + x]!;
     } else {
       const x = l - h;
       for (let y = 0; y < h; y++) lineKnown[y] = grid[y * w + x]!;
     }
-    if (!SL(n, bl, lineKnown, lineForced)) return 'bad';
+    if (!solveLine(n, blocks, lineKnown, lineForced)) return 'bad';
     for (let i = 0; i < n; i++) {
       const v = lineForced[i]!;
       if (v === -1) continue;
@@ -149,8 +178,17 @@ function PG(grid: Int8Array, w: number, h: number, rows: number[][], cols: numbe
   for (let i = 0; i < w * h; i++) if (grid[i] === -1) return 'stuck';
   return 'solved';
 }
-function LM(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, out: Float64Array): boolean {
-  const k = bl.length;
+
+// ---- weighted line marginals ----
+// One line's factor, weighed by the incoming message wF per cell (the
+// perpendicular factor's belief that the cell is filled, 0/1 when the cell
+// is known). Writes each cell's marginal (fraction of placement weight
+// that fills it) into out. Returns false when no placement has weight
+// (contradiction). Linear space: block products come from prefix products
+// of wF, so no log/exp is needed; wF is clamped to [0.01, 0.99] for
+// unknown cells, keeping every product inside double range.
+function lineMarginals(n: number, blocks: number[], known: Int8Array, wF: Float64Array, out: Float64Array): boolean {
+  const k = blocks.length;
   const W = MAXN + 1;
   const W2 = MAXN + 2;
   const fw = fwd;
@@ -160,6 +198,9 @@ function LM(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, out: Float
   for (let i = 0; i < n; i++) {
     const wf = wF[i]!;
     zeroPref[i + 1] = zeroPref[i] + (wf === 0 ? 1 : 0);
+    // reset the running product after a zero cell: without the reset every
+    // later prefix product is 0 and a block product spanning the zero
+    // divides 0 by 0. A product inside one zero-free segment stays > 0.
     prodPref[i + 1] = wf === 0 ? 1 : prodPref[i]! * wf;
   }
   const blockProd = (a: number, b: number) => {
@@ -170,7 +211,7 @@ function LM(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, out: Float
   fw[0] = 1;
   for (let i = 1; i <= n; i++) fw[i] = fw[i - 1]! * wE(i - 1);
   for (let j = 1; j <= k; j++) {
-    const L = bl[j - 1]!;
+    const L = blocks[j - 1]!;
     const base = j * W;
     const prev = (j - 1) * W;
     fw[base] = 0;
@@ -184,7 +225,7 @@ function LM(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, out: Float
   bw[k * W2 + n] = 1;
   for (let i = n - 1; i >= 0; i--) bw[k * W2 + i] = wE(i) * bw[k * W2 + i + 1]!;
   for (let j = k - 1; j >= 0; j--) {
-    const L = bl[j]!;
+    const L = blocks[j]!;
     const base = j * W2;
     const next = (j + 1) * W2;
     bw[base + n] = 0;
@@ -194,11 +235,11 @@ function LM(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, out: Float
       bw[base + i] = v;
     }
   }
-  const Z = fw[k * W + n]! + (k > 0 ? fw[(k - 1) * W + n - bl[k - 1]!]! * blockProd(n - bl[k - 1]!, n - 1) : 0);
+  const Z = fw[k * W + n]! + (k > 0 ? fw[(k - 1) * W + n - blocks[k - 1]!]! * blockProd(n - blocks[k - 1]!, n - 1) : 0);
   if (Z <= 0) return false;
   diff.fill(0, 0, n + 1);
   for (let j = 0; j < k; j++) {
-    const L = bl[j]!;
+    const L = blocks[j]!;
     const fbase = j * W;
     const bbase = (j + 1) * W2;
     for (let s = 0; s + L <= n; s++) {
@@ -209,18 +250,27 @@ function LM(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, out: Float
   let run = 0;
   for (let i = 0; i < n; i++) {
     run += diff[i]!;
+    // Every placement fills cell i or leaves it empty, so the empty weight
+    // is Z minus the filled weight: no second DP pass is needed.
     const emptyW = Z - run > 0 ? Z - run : 0;
     out[i] = run / (run + emptyW);
   }
   return true;
 }
+
+// ---- top-K placements of a line by BP weight (beam search) ----
+// Weights come from the other direction's BP marginals. Known cells pin
+// their value (impossible values get -INF). Returns up to K placements
+// (Int8Array 0/1) in decreasing weight order. Beam search with a suffix-max
+// (A*) priority explores the placement space broadly, unlike MAP +
+// 1-deviation, which missed the true placement too often.
 const NEG = -1e9;
-function TP(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, K: number, beamW: number): Int8Array[] {
+function topPlacements(n: number, blocks: number[], known: Int8Array, wF: Float64Array, K: number, beamW: number): Int8Array[] {
   const lwF = new Float64Array(n);
   const lwE = new Float64Array(n);
   for (let i = 0; i < n; i++) {
-    if (Kn[i] === 1) { lwF[i] = 0; lwE[i] = NEG; }
-    else if (Kn[i] === 0) { lwF[i] = NEG; lwE[i] = 0; }
+    if (known[i] === 1) { lwF[i] = 0; lwE[i] = NEG; }
+    else if (known[i] === 0) { lwF[i] = NEG; lwE[i] = 0; }
     else {
       const p = Math.min(0.99, Math.max(0.01, wF[i]));
       lwF[i] = Math.log(p);
@@ -232,12 +282,12 @@ function TP(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, K: number,
   for (let i = 0; i < n; i++) { pfF[i + 1] = pfF[i] + lwF[i]; pfE[i + 1] = pfE[i] + lwE[i]; }
   const rangeF = (a: number, b: number) => (b < a ? 0 : pfF[b + 1] - pfF[a]);
   const rangeE = (a: number, b: number) => (b < a ? 0 : pfE[b + 1] - pfE[a]);
-  const k = bl.length;
+  const k = blocks.length;
   const W = MAXN + 1;
   const suf = new Float64Array((k + 1) * W);
   for (let i = 0; i <= n; i++) suf[k * W + i] = i < n ? rangeE(i, n - 1) : 0;
   for (let j = k - 1; j >= 0; j--) {
-    const L = bl[j]!;
+    const L = blocks[j]!;
     for (let i = n; i >= 0; i--) {
       let best = NEG;
       if (i < n) best = lwE[i]! + suf[j * W + i + 1]!;
@@ -252,7 +302,7 @@ function TP(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, K: number,
   type Beam = { score: number; nextPos: number; starts: number[]; prio: number };
   let beam: Beam[] = [{ score: 0, nextPos: 0, starts: [], prio: suf[0]! }];
   for (let j = 0; j < k; j++) {
-    const L = bl[j]!;
+    const L = blocks[j]!;
     const cands: Beam[] = [];
     for (const b of beam) {
       for (let st = b.nextPos; st + L <= n; st++) {
@@ -276,66 +326,81 @@ function TP(n: number, bl: number[], Kn: Int8Array, wF: Float64Array, K: number,
   results.sort((a, b) => b.score - a.score);
   return results.slice(0, K).map((r) => {
     const arr = new Int8Array(n).fill(0);
-    r.starts.forEach((st, j) => { for (let t = st; t < st + bl[j]!; t++) arr[t] = 1; });
+    r.starts.forEach((st, j) => { for (let t = st; t < st + blocks[j]!; t++) arr[t] = 1; });
     return arr;
   });
 }
+
+// ---- loopy belief propagation ----
+// rowBel/colBel: per-cell beliefs from the row/column factors. One sweep
+// recomputes every row from the column beliefs and every column from the
+// row beliefs, damped; `iters` sweeps run, warm-started from the beliefs
+// passed in. marg gets the combined marginal per cell. Returns false on
+// contradiction. Known cells stay pinned at 0/1.
 const BP_ITERS = 8;
-const lW = new Float64Array(MAXN);
-const lK = new Int8Array(MAXN);
-function BP(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], RB: Float64Array, CB: Float64Array, M: Float64Array, iters: number): boolean {
+const lineW = new Float64Array(MAXN);
+const lineKnown2 = new Int8Array(MAXN);
+
+function runBP(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], rowBel: Float64Array, colBel: Float64Array, marg: Float64Array, iters: number): boolean {
   const clamp = (v: number) => (v < 0.01 ? 0.01 : v > 0.99 ? 0.99 : v);
   for (let it = 0; it < iters; it++) {
+    // rows from column beliefs
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const g = grid[y * w + x]!;
-        lK[x] = g;
-        lW[x] = g === 1 ? 1 : g === 0 ? 0 : clamp(CB[y * w + x]!);
+        lineKnown2[x] = g;
+        lineW[x] = g === 1 ? 1 : g === 0 ? 0 : clamp(colBel[y * w + x]!);
       }
-      if (!LM(w, rows[y]!, lK, lW, mL)) return false;
+      if (!lineMarginals(w, rows[y]!, lineKnown2, lineW, margLine)) return false;
       for (let x = 0; x < w; x++) {
         const idx = y * w + x;
         if (grid[idx] === -1) {
-          const m = mL[x]!;
-          const wgt = lW[x]!;
+          const m = margLine[x]!;
+          const wgt = lineW[x]!;
           const r1 = m / wgt;
           const r0 = (1 - m) / (1 - wgt);
           let r = r1 / (r1 + r0);
           r = r < 0.01 ? 0.01 : r > 0.99 ? 0.99 : r;
-          RB[idx] = 0.5 * RB[idx]! + 0.5 * r;
+          rowBel[idx] = 0.5 * rowBel[idx]! + 0.5 * r;
         }
       }
     }
+    // columns from row beliefs
     for (let x = 0; x < w; x++) {
       for (let y = 0; y < h; y++) {
         const g = grid[y * w + x]!;
-        lK[y] = g;
-        lW[y] = g === 1 ? 1 : g === 0 ? 0 : clamp(RB[y * w + x]!);
+        lineKnown2[y] = g;
+        lineW[y] = g === 1 ? 1 : g === 0 ? 0 : clamp(rowBel[y * w + x]!);
       }
-      if (!LM(h, cols[x]!, lK, lW, mL)) return false;
+      if (!lineMarginals(h, cols[x]!, lineKnown2, lineW, margLine)) return false;
       for (let y = 0; y < h; y++) {
         const idx = y * w + x;
         if (grid[idx] === -1) {
-          const m = mL[y]!;
-          const wgt = lW[y]!;
+          const m = margLine[y]!;
+          const wgt = lineW[y]!;
           const r1 = m / wgt;
           const r0 = (1 - m) / (1 - wgt);
           let r = r1 / (r1 + r0);
           r = r < 0.01 ? 0.01 : r > 0.99 ? 0.99 : r;
-          CB[idx] = 0.5 * CB[idx]! + 0.5 * r;
+          colBel[idx] = 0.5 * colBel[idx]! + 0.5 * r;
         }
       }
     }
   }
   for (let i = 0; i < w * h; i++) {
-    if (grid[i] !== -1) { M[i] = grid[i]!; continue; }
-    const r = RB[i]!;
-    const c = CB[i]!;
-    M[i] = (r * c) / (r * c + (1 - r) * (1 - c));
+    if (grid[i] !== -1) { marg[i] = grid[i]!; continue; }
+    const r = rowBel[i]!;
+    const c = colBel[i]!;
+    marg[i] = (r * c) / (r * c + (1 - r) * (1 - c));
   }
   return true;
 }
-function PR(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], trialCap: number): string {
+
+// ---- probing ----
+// Try every unknown cell both ways (with propagation); a value that
+// contradicts is ruled out, forcing the other. Repeats until a full pass
+// fixes nothing. `trialCap` bounds the work. Returns 'solved' | 'stuck' | 'bad'.
+function probe(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], trialCap: number): string {
   let trials = 0;
   for (;;) {
     let changed = false;
@@ -351,7 +416,7 @@ function PR(grid: Int8Array, w: number, h: number, rows: number[][], cols: numbe
         g2[idx] = v;
         trials++;
         if (trials > trialCap) return 'stuck';
-        const st = PG(g2, w, h, rows, cols, [y, h + x]);
+        const st = propagate(g2, w, h, rows, cols, [y, h + x]);
         if (st === 'bad') { if (v === 0) ok0 = false; else ok1 = false; }
         if (st === 'solved') {
           grid.set(g2);
@@ -361,7 +426,7 @@ function PR(grid: Int8Array, w: number, h: number, rows: number[][], cols: numbe
       if (!ok0 && !ok1) return 'bad';
       if (!ok0 || !ok1) {
         grid[idx] = ok0 ? 0 : 1;
-        const st = PG(grid, w, h, rows, cols, [y, h + x]);
+        const st = propagate(grid, w, h, rows, cols, [y, h + x]);
         if (st === 'bad') return 'bad';
         if (st === 'solved') return 'solved';
         changed = true;
@@ -373,60 +438,66 @@ function PR(grid: Int8Array, w: number, h: number, rows: number[][], cols: numbe
     }
   }
 }
-const B = { nodes: 0 };
-function DF(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], RB: Float64Array, CB: Float64Array, M: Float64Array, depth: number, init?: number[]): boolean {
-  const st = PG(grid, w, h, rows, cols, init);
+
+// ---- depth-first search ----
+const budget = { nodes: 0 };
+
+function dfs(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][], rowBel: Float64Array, colBel: Float64Array, marg: Float64Array, depth: number, init?: number[]): boolean {
+  const st = propagate(grid, w, h, rows, cols, init);
   if (st === 'bad') return false;
   if (st === 'solved') return true;
-  if (--B.nodes < 0) return false;
-  if (!BP(grid, w, h, rows, cols, RB, CB, M, BP_ITERS)) return false;
+  if (--budget.nodes < 0) return false;
+  if (!runBP(grid, w, h, rows, cols, rowBel, colBel, marg, BP_ITERS)) return false;
   let bi = -1;
   let bd = 2;
   for (let i = 0; i < w * h; i++) {
     if (grid[i] === -1) {
-      const d = Math.abs(M[i]! - 0.5);
+      const d = Math.abs(marg[i]! - 0.5);
       if (d < bd) { bd = d; bi = i; }
     }
   }
   if (bi < 0) return false;
   const y = (bi / w) | 0;
   const x = bi % w;
-  const RK = new Int8Array(w);
-  const RW = new Float64Array(w);
-  for (let i = 0; i < w; i++) { RK[i] = grid[y * w + i]!; RW[i] = M[y * w + i]!; }
-  const CK = new Int8Array(h);
-  const CW = new Float64Array(h);
-  for (let i = 0; i < h; i++) { CK[i] = grid[i * w + x]!; CW[i] = M[i * w + x]!; }
-  const RT = TP(w, rows[y]!, RK, RW, 12, 64);
-  const CT = TP(h, cols[x]!, CK, CW, 12, 64);
-  if (!RT.length && !CT.length) return false;
-  const UR = !!RT.length && (!CT.length || RT.length <= CT.length);
-  const P = UR ? RT : CT;
-  for (const pl of P) {
+  const rowKnown = new Int8Array(w);
+  const rowW = new Float64Array(w);
+  for (let i = 0; i < w; i++) { rowKnown[i] = grid[y * w + i]!; rowW[i] = marg[y * w + i]!; }
+  const colKnown = new Int8Array(h);
+  const colW = new Float64Array(h);
+  for (let i = 0; i < h; i++) { colKnown[i] = grid[i * w + x]!; colW[i] = marg[i * w + x]!; }
+  const rowTop = topPlacements(w, rows[y]!, rowKnown, rowW, 12, 64);
+  const colTop = topPlacements(h, cols[x]!, colKnown, colW, 12, 64);
+  if (!rowTop.length && !colTop.length) return false;
+  const useRow = !!rowTop.length && (!colTop.length || rowTop.length <= colTop.length);
+  const placements = useRow ? rowTop : colTop;
+  for (const pl of placements) {
     const g2 = grid.slice();
-    if (UR) {
+    if (useRow) {
       for (let i = 0; i < w; i++) g2[y * w + i] = pl[i]!;
     } else {
       for (let i = 0; i < h; i++) g2[i * w + x] = pl[i]!;
     }
-    const I2: number[] = UR ? [y] : [h + x];
-    if (UR) { for (let i = 0; i < w; i++) I2.push(h + i); }
-    else { for (let i = 0; i < h; i++) I2.push(i); }
-    if (DF(g2, w, h, rows, cols, RB, CB, M, depth + 1, I2)) {
+    const init2: number[] = useRow ? [y] : [h + x];
+    if (useRow) { for (let i = 0; i < w; i++) init2.push(h + i); }
+    else { for (let i = 0; i < h; i++) init2.push(i); }
+    if (dfs(g2, w, h, rows, cols, rowBel, colBel, marg, depth + 1, init2)) {
       grid.set(g2);
       return true;
     }
   }
   return false;
 }
-function MC(n: number, bl: number[], pat: Int8Array, off: number, stride: number): number {
-  const k = bl.length;
+
+// ---- minFlips cost (min Hamming distance of a line to a valid placement) ----
+// DP over blocks; the gap cell before a block is enforced via dp[prev+gapIdx].
+function minCostLine(n: number, blocks: number[], pat: Int8Array, off: number, stride: number): number {
+  const k = blocks.length;
   const INF = 1e9;
   const dp = new Float64Array((k + 1) * (n + 1)).fill(INF);
   dp[0] = 0;
   for (let i = 1; i <= n; i++) dp[i] = dp[i - 1]! + (pat[off + (i - 1) * stride]! === 1 ? 1 : 0);
   for (let j = 1; j <= k; j++) {
-    const L = bl[j - 1]!;
+    const L = blocks[j - 1]!;
     const base = j * (n + 1);
     const prev = (j - 1) * (n + 1);
     for (let i = 0; i <= n; i++) {
@@ -443,136 +514,160 @@ function MC(n: number, bl: number[], pat: Int8Array, off: number, stride: number
   }
   return dp[k * (n + 1) + n]!;
 }
-function LO(n: number, bl: number[], pat: Int8Array, off: number, stride: number): boolean {
+function lineOk2(n: number, blocks: number[], pat: Int8Array, off: number, stride: number): boolean {
   let bi = 0;
   let run = 0;
   for (let i = 0; i < n; i++) {
     const v = pat[off + i * stride]!;
     if (v === 1) run++;
     else if (run > 0) {
-      if (bi >= bl.length || bl[bi] !== run) return false;
+      if (bi >= blocks.length || blocks[bi] !== run) return false;
       bi++;
       run = 0;
     }
   }
   if (run > 0) {
-    if (bi >= bl.length || bl[bi] !== run) return false;
+    if (bi >= blocks.length || blocks[bi] !== run) return false;
     bi++;
   }
-  return bi === bl.length;
+  return bi === blocks.length;
 }
-function GR(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][]): number {
-  const RC = new Float64Array(h);
-  const CC = new Float64Array(w);
+// Greedy hill-climbing on total minFlips cost; only scans cells in violated
+// lines. Deterministic. Returns the cost.
+function greedy(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][]): number {
+  const rowCost = new Float64Array(h);
+  const colCost = new Float64Array(w);
   let cost = 0;
-  for (let y = 0; y < h; y++) { RC[y] = MC(w, rows[y]!, grid, y * w, 1); cost += RC[y]!; }
-  for (let x = 0; x < w; x++) { CC[x] = MC(h, cols[x]!, grid, x, w); cost += CC[x]!; }
+  for (let y = 0; y < h; y++) { rowCost[y] = minCostLine(w, rows[y]!, grid, y * w, 1); cost += rowCost[y]!; }
+  for (let x = 0; x < w; x++) { colCost[x] = minCostLine(h, cols[x]!, grid, x, w); cost += colCost[x]!; }
   for (let iter = 0; iter < 100 && cost > 0; iter++) {
-    let BI = -1;
-    let BD = 0;
+    let bestIdx = -1;
+    let bestDelta = 0;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      if (RC[y] === 0 && CC[x] === 0) continue;
+      if (rowCost[y] === 0 && colCost[x] === 0) continue;
       const idx = y * w + x;
       grid[idx] = 1 - grid[idx]!;
-      const nr = MC(w, rows[y]!, grid, y * w, 1);
-      const nc = MC(h, cols[x]!, grid, x, w);
+      const nr = minCostLine(w, rows[y]!, grid, y * w, 1);
+      const nc = minCostLine(h, cols[x]!, grid, x, w);
       grid[idx] = 1 - grid[idx]!;
-      const delta = (nr + nc) - (RC[y]! + CC[x]!);
-      if (delta < BD) { BD = delta; BI = idx; }
+      const delta = (nr + nc) - (rowCost[y]! + colCost[x]!);
+      if (delta < bestDelta) { bestDelta = delta; bestIdx = idx; }
     }
-    if (BI < 0) break;
-    grid[BI] = 1 - grid[BI]!;
-    cost += BD;
-    const y = (BI / w) | 0;
-    const x = BI % w;
-    RC[y] = MC(w, rows[y]!, grid, y * w, 1);
-    CC[x] = MC(h, cols[x]!, grid, x, w);
+    if (bestIdx < 0) break;
+    grid[bestIdx] = 1 - grid[bestIdx]!;
+    cost += bestDelta;
+    const y = (bestIdx / w) | 0;
+    const x = bestIdx % w;
+    rowCost[y] = minCostLine(w, rows[y]!, grid, y * w, 1);
+    colCost[x] = minCostLine(h, cols[x]!, grid, x, w);
   }
   return cost;
 }
-let RN = 0;
-function RD(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][]): boolean {
-  const st = PG(grid, w, h, rows, cols);
+// Ruin-and-recreate: unassign a region, then propagate + a small
+// first-unknown cell DFS to refill it. Returns true if solved.
+let ruinNodes = 0;
+function ruinDfs(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][]): boolean {
+  const st = propagate(grid, w, h, rows, cols);
   if (st === 'bad') return false;
   if (st === 'solved') return true;
-  if (++RN > 200) return false;
+  if (++ruinNodes > 80) return false;
   let bi = -1;
   for (let i = 0; i < w * h; i++) if (grid[i] === -1) { bi = i; break; }
   if (bi < 0) return false;
   for (const v of [1, 0]) {
     const g2 = grid.slice();
     g2[bi] = v;
-    if (RD(g2, w, h, rows, cols)) { grid.set(g2); return true; }
-    if (RN > 200) return false;
+    if (ruinDfs(g2, w, h, rows, cols)) { grid.set(g2); return true; }
+    if (ruinNodes > 80) return false;
   }
   return false;
 }
-function RS(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][]): boolean {
+function ruinSolve(grid: Int8Array, w: number, h: number, rows: number[][], cols: number[][]): boolean {
+  // Violated rows/cols of the current (greedy) grid.
   const vRows: number[] = [];
   const vCols: number[] = [];
-  for (let y = 0; y < h; y++) if (!LO(w, rows[y]!, grid, y * w, 1)) vRows.push(y);
-  for (let x = 0; x < w; x++) if (!LO(h, cols[x]!, grid, x, w)) vCols.push(x);
+  for (let y = 0; y < h; y++) if (!lineOk2(w, rows[y]!, grid, y * w, 1)) vRows.push(y);
+  for (let x = 0; x < w; x++) if (!lineOk2(h, cols[x]!, grid, x, w)) vCols.push(x);
   if (!vRows.length && !vCols.length) return true;
   const base = grid.slice();
+  // Try widening ruins: violated rows fully + a band of columns around the
+  // violated columns (and the symmetric version). Width grows 0,1,2,4,8.
   for (const widen of [0, 2, 4]) {
+    // rows + column band
     {
       const g = base.slice();
       for (const y of vRows) for (let x = 0; x < w; x++) g[y * w + x] = -1;
       const lo = Math.max(0, Math.min(...vCols) - widen);
       const hi = Math.min(w - 1, Math.max(...vCols) + widen);
       for (let x = lo; x <= hi; x++) for (let y = 0; y < h; y++) g[y * w + x] = -1;
-      RN = 0;
-      if (RD(g, w, h, rows, cols)) { grid.set(g); return true; }
+      ruinNodes = 0;
+      if (ruinDfs(g, w, h, rows, cols)) { grid.set(g); return true; }
     }
+    // columns + row band
     {
       const g = base.slice();
       for (const x of vCols) for (let y = 0; y < h; y++) g[y * w + x] = -1;
       const lo = Math.max(0, Math.min(...vRows) - widen);
       const hi = Math.min(h - 1, Math.max(...vRows) + widen);
       for (let y = lo; y <= hi; y++) for (let x = 0; x < w; x++) g[y * w + x] = -1;
-      RN = 0;
-      if (RD(g, w, h, rows, cols)) { grid.set(g); return true; }
+      ruinNodes = 0;
+      if (ruinDfs(g, w, h, rows, cols)) { grid.set(g); return true; }
     }
   }
   return false;
 }
-function SP(p: { w: number; h: number; rows: number[][]; cols: number[][] }, nodeBudget: number): Int8Array {
+
+// ---- solve one puzzle ----
+function solvePuzzle(p: { w: number; h: number; rows: number[][]; cols: number[][] }, nodeBudget: number): Int8Array {
   const { w, h, rows, cols } = p;
   const grid = new Int8Array(w * h).fill(-1);
-  const M = new Float64Array(w * h);
-  const RB = new Float64Array(w * h).fill(0.5);
-  const CB = new Float64Array(w * h).fill(0.5);
-  const st = PG(grid, w, h, rows, cols);
+  const marg = new Float64Array(w * h);
+  const rowBel = new Float64Array(w * h).fill(0.5);
+  const colBel = new Float64Array(w * h).fill(0.5);
+  const st = propagate(grid, w, h, rows, cols);
   if (st === 'solved') return grid;
-  const pst = PR(grid, w, h, rows, cols, 30000);
+  // Probing collapses the 40-50 puzzles almost entirely (a few key cells
+  // cascade through propagation) and costs little; cap its trials.
+  const pst = probe(grid, w, h, rows, cols, 30000);
   if (pst === 'solved') return grid;
   if (pst === 'bad') return new Int8Array(w * h).fill(0);
-  B.nodes = nodeBudget;
-  const ok = DF(grid, w, h, rows, cols, RB, CB, M, 0);
+  budget.nodes = nodeBudget;
+  const ok = dfs(grid, w, h, rows, cols, rowBel, colBel, marg, 0);
   if (ok) return grid;
-  if (!BP(grid, w, h, rows, cols, RB, CB, M, 30)) {
+
+  // budget out: answer with the BP-best grid (valid format, may score 0)
+  if (!runBP(grid, w, h, rows, cols, rowBel, colBel, marg, 30)) {
     return new Int8Array(w * h).fill(0);
   }
   const out = new Int8Array(w * h);
-  for (let i = 0; i < w * h; i++) out[i] = grid[i] === -1 ? (M[i]! >= 0.5 ? 1 : 0) : grid[i]!;
-  GR(out, w, h, rows, cols);
-  if (RS(out, w, h, rows, cols)) return out;
+  for (let i = 0; i < w * h; i++) out[i] = grid[i] === -1 ? (marg[i]! >= 0.5 ? 1 : 0) : grid[i]!;
+  // Ruin-and-recreate: the BP-argmax is only a few flips off; greedy gets
+  // it closer, then ruining the violated lines (widening) lets propagation
+  // + a small DFS refill the region correctly.
+  greedy(out, w, h, rows, cols);
+  if (ruinSolve(out, w, h, rows, cols)) return out;
+  // Uncertainty ruin: unassign every cell BP is unsure about (|marg-0.5| <
+  // threshold), then propagate + small DFS. Catches wrong cells that sit in
+  // lines that happen to satisfy their clues.
   for (const th of [0.1, 0.2, 0.3]) {
     const g = out.slice();
-    for (let i = 0; i < w * h; i++) if (Math.abs(M[i]! - 0.5) < th) g[i] = -1;
-    RN = 0;
-    if (RD(g, w, h, rows, cols)) return g;
+    for (let i = 0; i < w * h; i++) if (Math.abs(marg[i]! - 0.5) < th) g[i] = -1;
+    ruinNodes = 0;
+    if (ruinDfs(g, w, h, rows, cols)) return g;
   }
   return out;
 }
+
+// ---- main ----
 const ids = readdirSync(IN).sort();
-const puzzles = ids.map((id) => ({ id, p: PP(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
+const puzzles = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
+// smallest first: cheap puzzles leave their work budget to the big ones
 puzzles.sort((a, b) => a.p.w * a.p.h - b.p.w * b.p.h);
 const TOTAL_NODES = 500;
 const totalArea = puzzles.reduce((s, x) => s + x.p.w * x.p.h, 0);
 for (const { id, p } of puzzles) {
   const share = Math.max(200, Math.floor((TOTAL_NODES * p.w * p.h) / totalArea));
-  const grid = SP(p, share);
+  const grid = solvePuzzle(p, share);
   const lines: string[] = [];
   for (let y = 0; y < p.h; y++) {
     let s = '';
